@@ -2,8 +2,10 @@ use std::{
     collections::HashSet,
     hash::{DefaultHasher, Hash, Hasher},
     path::PathBuf,
+    sync::Arc,
 };
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use seelen_core::system_state::{SysTrayIcon, SystrayIconAction, WindowHandle, WindowIdentity};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
@@ -25,7 +27,6 @@ use crate::{
         application::windows::{TrayState, util::Util},
         domain::{SystemTrayEvent, TrayIconConfig},
     },
-    utils::constants::SEELEN_COMMON,
     windows_api::{WindowsApi, icon::convert_hicon_to_rgba_image},
 };
 use slu_ipc::messages::{IconEventData, TrayIconPatch, Win32TrayEvent};
@@ -100,8 +101,9 @@ impl TrayState {
         }
     }
 
-    /// Image of the icon handle, converted and written to disk only the first time
-    /// it is seen for the owner.
+    /// Image of the icon handle, converted and encoded only the first time it is seen
+    /// for the owner. The events only carry the image hash, the webviews request the
+    /// encoded image on demand (see `TrayState::icon_data_uri`).
     fn icon_image(&self, owner_key: &str, icon_handle: isize) -> Option<SavedIconImage> {
         if let Some(image) = self
             .images
@@ -111,7 +113,7 @@ impl TrayState {
             return Some(image);
         }
 
-        let image = save_icon_image(owner_key, icon_handle)?;
+        let image = load_icon_image(icon_handle)?;
         self.images.with_lock(|images| {
             images
                 .entry(owner_key.to_string())
@@ -121,24 +123,34 @@ impl TrayState {
         Some(image)
     }
 
-    /// Drops (and deletes from disk) the cached images of owners that no longer have icons.
+    /// Data URI (`data:image/png;base64,...`) of the image currently shown by the icon
+    /// of the session, `None` if the icon is unknown or has no image.
+    pub(super) fn icon_data_uri(&self, session_id: &str) -> Option<String> {
+        let (owner, icon_handle) = self
+            .icons
+            .get(session_id, |icon| -> Option<(String, isize)> {
+                Some((
+                    image_owner_key(icon.window_handle, &icon.session_id),
+                    icon.icon_handle?,
+                ))
+            })??;
+        self.images
+            .get(&owner, |images| {
+                images
+                    .get(&icon_handle)
+                    .map(|image| image.data_uri.to_string())
+            })
+            .flatten()
+    }
+
+    /// Drops the cached images of owners that no longer have icons.
     fn release_unused_images(&self) {
         let owners: HashSet<String> = self
             .icons
             .map(|(id, icon)| image_owner_key(icon.window_handle, id))
             .into_iter()
             .collect();
-        let mut released = Vec::new();
-        self.images.retain(|(owner, images)| {
-            let keep = owners.contains(owner);
-            if !keep {
-                released.extend(images.drain().map(|(_, image)| image.path));
-            }
-            keep
-        });
-        for path in released {
-            let _ = std::fs::remove_file(path);
-        }
+        self.images.retain(|(owner, _)| owners.contains(owner));
     }
 
     /// Whether the icon's window still exists and still belongs to the process
@@ -293,7 +305,6 @@ impl TrayState {
         {
             icon.icon_handle = Some(icon_handle);
             icon.icon_image_hash = Some(image.hash);
-            icon.icon_path = Some(image.path);
             icon.is_glyph = image.is_glyph;
         }
 
@@ -348,7 +359,6 @@ impl TrayState {
                 .unwrap_or_default(),
             icon_handle,
             icon_image_hash: image.as_ref().map(|image| image.hash.clone()),
-            icon_path: image.as_ref().map(|image| image.path.clone()),
             is_glyph: image.is_some_and(|image| image.is_glyph),
             callback_message: icon_data.callback_message,
             version: icon_data.version,
@@ -484,11 +494,12 @@ impl TrayState {
     }
 }
 
-/// Icon image written to disk by `save_icon_image`.
+/// Icon image encoded in memory, ready to be served to the webviews.
 #[derive(Clone)]
 pub(super) struct SavedIconImage {
     hash: String,
-    path: PathBuf,
+    /// `data:image/png;base64,...` URI, shared between the clones of the cached image.
+    data_uri: Arc<str>,
     is_glyph: bool,
 }
 
@@ -511,9 +522,8 @@ fn window_program_path(icon_data: &IconEventData) -> Option<PathBuf> {
         .and_then(|handle| Window::from(handle).exe_path().ok_logged())
 }
 
-/// Key the icon images are cached and named by: the owner window identity, as
-/// `HICON` handles are only unique per process lifetime, or the session id for
-/// icons without window.
+/// Key the icon images are cached by: the owner window identity, as `HICON` handles are
+/// only unique per process lifetime, or the session id for icons without window.
 fn image_owner_key(window: Option<WindowIdentity>, session_id: &str) -> String {
     match window {
         Some(window) => window.to_string(),
@@ -521,19 +531,26 @@ fn image_owner_key(window: Option<WindowIdentity>, session_id: &str) -> String {
     }
 }
 
-/// Saves the icon image as png in the temp dir, unless it is already there.
-fn save_icon_image(owner_key: &str, icon_handle: isize) -> Option<SavedIconImage> {
+/// Converts the icon handle to an image and encodes it as a data URI.
+fn load_icon_image(icon_handle: isize) -> Option<SavedIconImage> {
     let img = convert_hicon_to_rgba_image(&HICON(icon_handle as _)).ok()?;
-    let path = SEELEN_COMMON
-        .app_temp_dir()
-        .join(format!("{owner_key}__{:x}.png", icon_handle as usize));
-    if !path.exists() {
-        img.save(&path).ok_logged()?;
-    }
+    encode_icon_image(&img)
+}
+
+/// Encodes the icon image as a png data URI, keeping it in memory only.
+fn encode_icon_image(img: &image::RgbaImage) -> Option<SavedIconImage> {
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgba8(img.clone())
+        .write_to(
+            &mut std::io::Cursor::new(&mut png),
+            image::ImageFormat::Png,
+        )
+        .ok_logged()?;
+    let data_uri: Arc<str> = format!("data:image/png;base64,{}", STANDARD.encode(&png)).into();
     Some(SavedIconImage {
-        hash: image_to_hash(&img),
-        path,
-        is_glyph: is_glyph_image(&img),
+        hash: image_to_hash(img),
+        data_uri,
+        is_glyph: is_glyph_image(img),
     })
 }
 
@@ -591,6 +608,8 @@ fn session_identity(data: &IconEventData) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, OnceLock};
+
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
 
     use super::*;
     use crate::utils::{
@@ -730,7 +749,7 @@ mod tests {
         state.icons.with_lock(|icons| {
             let icon = icons.get_mut(&guid.to_string()).unwrap();
             icon.icon_handle = Some(0x1234);
-            icon.icon_path = Some(PathBuf::from("icon.png"));
+            icon.icon_image_hash = Some("hash".to_string());
         });
 
         assert!(state.process_event(set_icon(guid, 0)).is_some());
@@ -738,9 +757,9 @@ mod tests {
         assert_eq!(
             state.icons.get(&guid.to_string(), |icon| (
                 icon.icon_handle,
-                icon.icon_path.clone()
+                icon.icon_image_hash.clone()
             )),
-            Some((Some(0x1234), Some(PathBuf::from("icon.png"))))
+            Some((Some(0x1234), Some("hash".to_string())))
         );
 
         // the same image as before and further clears don't change anything while blinking
@@ -801,5 +820,120 @@ mod tests {
             Some(4)
         );
         assert_eq!(*reported.lock(), [(guid.to_string(), 4)]);
+    }
+
+    /// Small image with several colors (not a glyph).
+    fn sample_image() -> image::RgbaImage {
+        image::RgbaImage::from_fn(2, 2, |x, y| match (x, y) {
+            (0, 0) => image::Rgba([255, 0, 0, 255]),
+            (1, 0) => image::Rgba([0, 255, 0, 255]),
+            (0, 1) => image::Rgba([0, 0, 255, 255]),
+            _ => image::Rgba([255, 255, 255, 128]),
+        })
+    }
+
+    /// Image whose shape only lives in the alpha channel, as the shell glyphs.
+    fn glyph_image() -> image::RgbaImage {
+        image::RgbaImage::from_fn(2, 2, |x, _| {
+            if x == 0 {
+                image::Rgba([255, 255, 255, 255])
+            } else {
+                image::Rgba([0, 0, 0, 0])
+            }
+        })
+    }
+
+    #[test]
+    fn encodes_icon_images_as_png_data_uris() {
+        let saved = encode_icon_image(&sample_image()).expect("image should be encoded");
+
+        let encoded = saved
+            .data_uri
+            .strip_prefix("data:image/png;base64,")
+            .expect("data uri should have the png base64 prefix");
+        let png = STANDARD
+            .decode(encoded)
+            .expect("data uri should contain valid base64");
+        assert_eq!(&png[..4], &[0x89, 0x50, 0x4E, 0x47]);
+        assert!(!saved.is_glyph);
+        assert!(encode_icon_image(&glyph_image()).unwrap().is_glyph);
+
+        // the hash and the image only depend on the content
+        let again = encode_icon_image(&sample_image()).unwrap();
+        assert_eq!(saved.hash, again.hash);
+        assert_eq!(saved.data_uri, again.data_uri);
+        assert_ne!(saved.hash, encode_icon_image(&glyph_image()).unwrap().hash);
+    }
+
+    /// Seeds the image cache as if the icon had already been seen with the given handle.
+    fn seed_image(state: &TrayState, session_id: &str, icon_handle: isize) -> SavedIconImage {
+        let image = encode_icon_image(&sample_image()).unwrap();
+        state.images.with_lock(|images| {
+            images
+                .entry(session_id.to_string())
+                .or_default()
+                .insert(icon_handle, image.clone());
+        });
+        state.icons.with_lock(|icons| {
+            let icon = icons.get_mut(session_id).unwrap();
+            icon.icon_handle = Some(icon_handle);
+            icon.icon_image_hash = Some(image.hash.clone());
+        });
+        image
+    }
+
+    #[test]
+    fn serves_icon_images_from_the_memory_cache() {
+        let guid = uuid::Uuid::from_u128(1);
+        let (state, _) = tray_state(&[]);
+        state.process_event(add(guid));
+        let session_id = guid.to_string();
+        assert_eq!(state.icon_data_uri(&session_id), None);
+
+        let saved = seed_image(&state, &session_id, 0x1234);
+        assert_eq!(
+            state.icon_data_uri(&session_id).as_deref(),
+            Some(&*saved.data_uri)
+        );
+        assert_eq!(state.icon_data_uri(&session_id), state.icon_data_uri(&session_id));
+
+        // the cached image is shared, it is not encoded again
+        let cached = state
+            .images
+            .get(&session_id, |images| images.get(&0x1234).cloned())
+            .flatten()
+            .unwrap();
+        assert!(Arc::ptr_eq(&cached.data_uri, &saved.data_uri));
+
+        assert_eq!(state.icon_data_uri("unknown"), None);
+    }
+
+    #[test]
+    fn releasing_images_only_keeps_the_owners_with_icons() {
+        let kept = uuid::Uuid::from_u128(1);
+        let removed = uuid::Uuid::from_u128(2);
+        let (state, _) = tray_state(&[]);
+        state.process_event(add(kept));
+        state.process_event(add(removed));
+        let kept_id = kept.to_string();
+        let removed_id = removed.to_string();
+        seed_image(&state, &kept_id, 0x1234);
+        seed_image(&state, &removed_id, 0x5678);
+
+        let remove = Win32TrayEvent::IconRemove {
+            data: IconEventData::from(TrayIconPatch {
+                guid: Some(removed),
+                ..Default::default()
+            }),
+        };
+        assert!(matches!(
+            state.process_event(remove),
+            Some(SystrayEvent::IconRemove(_))
+        ));
+
+        assert!(state.icon_data_uri(&kept_id).is_some());
+        assert_eq!(state.icon_data_uri(&removed_id), None);
+        assert!(state.images.contains_key(&kept_id));
+        assert!(!state.images.contains_key(&removed_id));
     }
 }

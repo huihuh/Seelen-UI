@@ -98,6 +98,10 @@ impl SystemTraySystem for WindowsSystemTray {
         self.state.icons.values()
     }
 
+    fn icon_data_uri(&self, session_id: &str) -> Option<String> {
+        self.state.icon_data_uri(session_id)
+    }
+
     fn send_action(&self, session_id: &str, action: &SystrayIconAction) -> Result<()> {
         self.state.send_action(session_id, action)
     }
@@ -145,9 +149,10 @@ pub(super) struct TrayState {
     /// Process that owned each icon's window when it was registered, used to
     /// detect a recycled window handle.
     owners: SyncHashMap<String, u32>,
-    /// Icon images already written to disk, by owner (see `image_owner_key`) and `HICON`.
-    /// Apps like Task Manager switch between a few hidden icons on every update, so
-    /// each `HICON` is converted and written only once.
+    /// Icon images encoded in memory (as png data URIs), by owner (see `image_owner_key`)
+    /// and `HICON`. Apps like Task Manager switch between a few hidden icons on every update,
+    /// so each `HICON` is converted and encoded only once; the icons events only carry the
+    /// image hash and the webviews request the image on demand.
     images: SyncHashMap<String, HashMap<isize, SavedIconImage>>,
     /// Protocol version last negotiated by each icon key (see `TrayIconConfig::version`), to
     /// restore it on icons found again through `NIM_MODIFY`.

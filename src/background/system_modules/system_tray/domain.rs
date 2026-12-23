@@ -30,6 +30,10 @@ pub trait SystemTraySystem: Sized + Send + Sync {
     /// Live icons, unsorted and without the user settings applied (see `apply_configs`).
     fn icons(&self) -> Vec<SysTrayIcon>;
 
+    /// Data URI (`data:image/png;base64,...`) of the image currently shown by the icon of
+    /// the session, `None` if the icon is unknown or has no image.
+    fn icon_data_uri(&self, session_id: &str) -> Option<String>;
+
     fn send_action(&self, session_id: &str, action: &SystrayIconAction) -> Result<()>;
 
     /// Pinned state and order the OS kept for the icons, in display order. Only read once,
@@ -224,7 +228,6 @@ mod tests {
             guid: None,
             tooltip: String::new(),
             icon_handle: None,
-            icon_path: None,
             icon_image_hash: None,
             is_glyph: false,
             callback_message: None,

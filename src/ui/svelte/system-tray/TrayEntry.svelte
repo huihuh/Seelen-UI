@@ -1,10 +1,10 @@
 <script lang="ts">
   import { type SysTrayIcon, SystrayIconAction } from "@seelen-ui/lib/types";
-  import { convertFileSrc } from "@tauri-apps/api/core";
   import { invoke, SeelenCommand } from "@seelen-ui/lib";
   import { createSortable } from "@dnd-kit/svelte/sortable";
   import { MissingIcon } from "libs/ui/svelte/components/Icon";
   import Icon from "libs/ui/svelte/components/Icon/Icon.svelte";
+  import { trayIconImages } from "libs/ui/svelte/utils/trayIconImages.svelte.ts";
 
   interface Props {
     item: SysTrayIcon;
@@ -12,6 +12,12 @@
   }
 
   let { item, index }: Props = $props();
+
+  // the image is requested on demand (and cached) by its hash, see `trayIconImages`
+  const iconSrc = $derived(trayIconImages.get(item.iconImageHash));
+  $effect(() => {
+    trayIconImages.load(item.sessionId, item.iconImageHash);
+  });
 
   const sortable = createSortable({
     get id() {
@@ -93,19 +99,15 @@
     }}
   >
     <div class="system-tray-item-icon-box">
-      {#if !!item.iconPath}
+      {#if iconSrc}
         {#if item.isGlyph}
           <!-- single color glyph drawn for the taskbar theme, tinted by the theme instead -->
           <span
             class="system-tray-item-icon system-tray-item-icon-glyph"
-            style:--icon-url={`url("${convertFileSrc(item.iconPath)}?hash=${item.iconImageHash || "null"}")`}
+            style:--icon-url={`url("${iconSrc}")`}
           ></span>
         {:else}
-          <img
-            class="system-tray-item-icon"
-            src={convertFileSrc(item.iconPath) + `?hash=${item.iconImageHash || "null"}`}
-            alt=""
-          />
+          <img class="system-tray-item-icon" src={iconSrc} alt="" />
         {/if}
       {:else}
         <MissingIcon class="system-tray-item-icon" />

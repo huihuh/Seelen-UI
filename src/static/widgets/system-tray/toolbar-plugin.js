@@ -5,7 +5,14 @@ const GUIDS_TO_IGNORE = [
 ];
 
 const items = trayIcons
-  .filter((icon) => icon.isVisible && icon.isPromoted && !GUIDS_TO_IGNORE.includes(icon.guid))
+  .filter(
+    (icon) =>
+      icon.isVisible &&
+      icon.isPromoted &&
+      !GUIDS_TO_IGNORE.includes(icon.guid) &&
+      // the image is requested on demand, icons without image can't be rendered
+      !!icon.iconDataUri,
+  )
   .map((icon) => {
     const onClick = `invoke(SeelenCommand.SendSystemTrayIconAction, {
         id: "${icon.sessionId}",
@@ -35,8 +42,8 @@ const items = trayIcons
       onContextMenu,
       blinking: icon.isBlinking,
       content: Image({
-        path: icon.iconPath,
-        version: icon.iconImageHash,
+        // data:image/png;base64,... URI of the icon image
+        url: icon.iconDataUri,
         // single color glyphs drawn for the taskbar theme, tinted by the theme instead
         isMask: icon.isGlyph,
       }),

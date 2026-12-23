@@ -1,0 +1,66 @@
+name: "Build Unsigned"
+
+# Builds the binaries of this branch without code signing, SignPath or updater
+# signing keys (they are not available in forks). Based on the `build-binaries`
+# job of release.yml.
+
+on:
+  push:
+    branches:
+      - "fix/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-binaries:
+    runs-on: windows-latest
+    env:
+      TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          rust-targets: ${{ env.TARGET }}
+          cache-key-prefix: rust-build-x86_64-pc-windows-msvc
+
+      - name: Install frontend dependencies
+        run: npm install
+
+      - name: Build Hook DLL
+        run: cargo build --release --target ${{ env.TARGET }} -p sluhk
+
+      - name: Build (no bundle)
+        run: npx tauri build --ci --verbose --no-bundle --target ${{ env.TARGET }}
+
+      - name: List build output
+        shell: pwsh
+        run: |
+          Get-ChildItem "target/${{ env.TARGET }}/release" -File |
+            Sort-Object Name |
+            ForEach-Object { "{0}  {1:N0} bytes" -f $_.Name, $_.Length }
+
+      - name: Upload binaries to artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: seelen-ui-unsigned
+          path: |
+            target/${{ env.TARGET }}/release/static/**/*
+            target/${{ env.TARGET }}/release/*.exe
+            target/${{ env.TARGET }}/release/*.dll
+            target/${{ env.TARGET }}/release/SHA256SUMS
+            target/${{ env.TARGET }}/release/SHA256SUMS.sig
+          if-no-files-found: error
+
+  rust-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          node: false
+          cache-key-prefix: rust-test
+
+      - name: Test tray icon cache
+        run: cargo test --locked -p seelen-ui tray_icon

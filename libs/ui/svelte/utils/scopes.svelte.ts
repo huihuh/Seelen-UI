@@ -4,6 +4,7 @@ import { type AllSeelenCommandReturns, invoke, SeelenCommand, SeelenEvent, subsc
 import { NotificationsMode } from "@seelen-ui/lib/types";
 import { dateState } from "../runes/date.svelte.ts";
 import { dedupeBluetoothDevices, getIconNameForBTDevice } from "./bluetoothIcons.ts";
+import { trayIconImages } from "./trayIconImages.svelte.ts";
 
 class LazyScope<C extends SeelenCommand> {
   private _ready = $state.raw(false);
@@ -448,7 +449,23 @@ function trayStep(data: Data): boolean {
     return true;
   }
 
-  data.trayIcons = _trayIcons.data || [];
+  const icons = _trayIcons.data || [];
+  // the icons events only carry the image hash, the images are requested on demand and
+  // exposed as `iconDataUri` (data:image/png;base64,...)
+  const trayIcons = icons.map((icon: any) => {
+    trayIconImages.load(icon.sessionId, icon.iconImageHash);
+    return {
+      ...icon,
+      iconDataUri: trayIconImages.get(icon.iconImageHash) ?? null,
+    };
+  });
+
+  // wait for the images that are still loading, the ones that failed are rendered as missing
+  if (trayIcons.some((icon: any) => trayIconImages.isLoading(icon.iconImageHash))) {
+    return true;
+  }
+
+  data.trayIcons = trayIcons;
 
   return false;
 }

@@ -638,6 +638,7 @@ slu_commands_declaration! {
 
     // system tray
     GetSystemTrayIcons = get_system_tray_icons() -> Vec<SysTrayIcon>,
+    GetSystemTrayIcon = get_system_tray_icon(session_id: String) -> Option<String>,
     SendSystemTrayIconAction =
         @fallible()
         send_system_tray_icon_action(id: String, action: SystrayIconAction),

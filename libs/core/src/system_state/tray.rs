@@ -47,13 +47,11 @@ pub struct SysTrayIcon {
     /// Handle to the icon bitmap.
     pub icon_handle: Option<isize>,
 
-    /// Path to the icon image file.
-    pub icon_path: Option<PathBuf>,
-
     /// Hash of the icon image.
     ///
     /// Used to determine if the icon image has changed without having to
-    /// compare the entire image.
+    /// compare the entire image, and to identify the image when it is requested
+    /// on demand (see `GetSystemTrayIcon`).
     pub icon_image_hash: Option<String>,
 
     /// Whether the icon image is a single color glyph (all visible pixels share the same

@@ -36,6 +36,12 @@ impl crate::tauri_handlers::Handlers {
         get_manager().icons()
     }
 
+    /// Data URI (`data:image/png;base64,...`) of the icon image, requested on demand by the
+    /// webviews so the icons events stay small.
+    pub fn get_system_tray_icon(session_id: String) -> Option<String> {
+        get_manager().icon_data_uri(&session_id)
+    }
+
     pub fn send_system_tray_icon_action(id: String, action: SystrayIconAction) -> Result<()> {
         get_manager().send_action(&id, &action)
     }

@@ -113,6 +113,12 @@ impl SystemTrayManager {
         self.platform.send_action(session_id, action)
     }
 
+    /// Data URI (`data:image/png;base64,...`) of the image currently shown by the icon of
+    /// the session, `None` if the icon is unknown or has no image.
+    pub fn icon_data_uri(&self, session_id: &str) -> Option<String> {
+        self.platform.icon_data_uri(session_id)
+    }
+
     /// Shows the icon directly on the toolbar or only in the tray popup. The setting is
     /// stored by key, so it applies to every icon sharing it (e.g. all the instances of a
     /// multi-instance app).
