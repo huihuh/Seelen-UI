@@ -2,6 +2,10 @@ use std::{fs::create_dir, path::PathBuf};
 
 use slu_utils::{checksums::CheckSums, signature::sign_minisign};
 
+/// Written to SHA256SUMS.sig when the build has no signing key, `ensure_bundle_files_integrity`
+/// accepts it and still validates the checksums (fork builds without the upstream secret).
+const UNSIGNED_SIGNATURE_MARKER: &str = "UNSIGNED BUILD (no minisign signature)";
+
 fn main() {
     let _ = create_dir("gen");
 
@@ -56,14 +60,18 @@ where
 }
 
 fn sign_sha256sums(path: &PathBuf) {
-    let key_base64 =
-        std::env::var("TAURI_SIGNING_PRIVATE_KEY").expect("TAURI_SIGNING_PRIVATE_KEY missing");
-    let password = std::env::var("TAURI_SIGNING_PRIVATE_KEY_PASSWORD")
-        .expect("TAURI_SIGNING_PRIVATE_KEY_PASSWORD missing");
+    let sig_path = path.with_extension("sig");
+    let (Ok(key_base64), Ok(password)) = (
+        std::env::var("TAURI_SIGNING_PRIVATE_KEY"),
+        std::env::var("TAURI_SIGNING_PRIVATE_KEY_PASSWORD"),
+    ) else {
+        // no signing key (fork/unsigned builds): mark the checksums as unsigned
+        std::fs::write(&sig_path, UNSIGNED_SIGNATURE_MARKER).expect("Failed to write signature");
+        return;
+    };
 
     let data = std::fs::read(path).expect("Failed to read SHA256SUMS file");
     let signature = sign_minisign(&data, &key_base64, password).expect("Failed to sign data");
 
-    let sig_path = path.with_extension("sig");
     std::fs::write(&sig_path, signature).expect("Failed to write signature");
 }

@@ -49,6 +49,8 @@ jobs:
             target/${{ env.TARGET }}/release/static/**/*
             target/${{ env.TARGET }}/release/*.exe
             target/${{ env.TARGET }}/release/*.dll
+            target/${{ env.TARGET }}/release/SHA256SUMS
+            target/${{ env.TARGET }}/release/SHA256SUMS.sig
           if-no-files-found: error
 
   rust-test:
