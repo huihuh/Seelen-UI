@@ -1,7 +1,7 @@
 use std::{
     collections::HashSet,
     hash::{DefaultHasher, Hash, Hasher},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use seelen_core::system_state::{SysTrayIcon, SystrayIconAction, WindowHandle, WindowIdentity};
@@ -138,6 +138,47 @@ impl TrayState {
         });
         for path in released {
             let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Paths of the images the stored icons are currently using.
+    fn live_image_paths(&self) -> HashSet<PathBuf> {
+        self.icons
+            .map(|(_, icon)| icon.icon_path.clone())
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    /// Drops the cached image at `path` (inside `dir`) and deletes its file, unless another
+    /// icon still uses it.
+    ///
+    /// Must be called once the icons already point to their new image, so a webview is never
+    /// left requesting a path that no longer exists on disk.
+    fn release_icon_image(&self, dir: &Path, path: &Path) {
+        let in_use = self
+            .icons
+            .any(|(_, icon)| icon.icon_path.as_deref() == Some(path));
+        if in_use {
+            return;
+        }
+        self.images.retain(|(_, images)| {
+            images.retain(|_, image| image.path.as_path() != path);
+            !images.is_empty()
+        });
+        delete_icon_image(dir, path);
+    }
+
+    /// Deletes the icon images cached in the temp dir by previous sessions.
+    ///
+    /// Called once on startup, before the hook is installed and so before any icon is
+    /// registered: every cached image is an orphan. Seelen only allows a single instance per
+    /// user session, so no other running instance can be using them.
+    pub(super) fn cleanup_stale_images(&self) {
+        let live = self.live_image_paths();
+        let removed = remove_stale_icon_images(SEELEN_COMMON.app_temp_dir(), &live);
+        if removed > 0 {
+            log::info!("Removed {removed} stale tray icon images from the temp dir");
         }
     }
 
@@ -282,6 +323,8 @@ impl TrayState {
             icon.is_blinking = true;
         }
 
+        let previous_image_path = icon.icon_path.clone();
+
         // Avoid re-reading the icon image if it's the same as the existing icon.
         if let Some(icon_handle) = icon_data.icon_handle
             && icon_handle != 0
@@ -310,6 +353,15 @@ impl TrayState {
         }
 
         self.icons.upsert(icon.session_id.clone(), icon.clone());
+
+        // The image the icon used before is released once the stored icon already points to
+        // the new one, so it is not kept on disk by apps that replace their icon continuously.
+        if let Some(previous) = previous_image_path
+            && icon.icon_path.as_ref() != Some(&previous)
+        {
+            self.release_icon_image(SEELEN_COMMON.app_temp_dir(), &previous);
+        }
+
         Some(SystrayEvent::IconUpdate(icon))
     }
 
@@ -537,6 +589,87 @@ fn save_icon_image(owner_key: &str, icon_handle: isize) -> Option<SavedIconImage
     })
 }
 
+/// Whether `name` is the file name of an icon image cached by `save_icon_image`:
+/// `{owner_key}__{icon_handle:x}.png`.
+///
+/// The owner key is a window identity (`{hwnd:x}_{pid:x}_{created:x}`), a session id
+/// (`{hwnd:x}_{uid}`) or a guid, so it only contains hex digits, `-` and single `_`.
+fn is_icon_image_name(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".png") else {
+        return false;
+    };
+    let Some((owner, handle)) = stem.rsplit_once("__") else {
+        return false;
+    };
+    let is_owner_char = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'_' | b'-');
+    let is_handle_char = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    !owner.is_empty()
+        && !owner.contains("__")
+        && owner.bytes().all(is_owner_char)
+        && !handle.is_empty()
+        && handle.bytes().all(is_handle_char)
+}
+
+/// Deletes the icon image at `path`, only if it is a regular top-level file inside `dir`
+/// named like the images written by `save_icon_image`.
+///
+/// Best effort: a file that can not be deleted (e.g. still open) is left for the next cleanup.
+fn delete_icon_image(dir: &Path, path: &Path) {
+    let is_cached_image = path.parent() == Some(dir)
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(is_icon_image_name)
+        && std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_file());
+    if !is_cached_image {
+        return;
+    }
+    if let Err(err) = std::fs::remove_file(path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        log::debug!("Failed to delete tray icon image {}: {err}", path.display());
+    }
+}
+
+/// Deletes the icon images cached in `dir` that are not listed in `in_use`.
+///
+/// Only top-level regular files named like the images written by `save_icon_image`
+/// (`{owner_key}__{icon_handle:x}.png`) are candidates. The other files and folders sharing
+/// the temp dir (`sluhk-*.dll`, `twm_*.json`, `{hwnd}_badge.png`, `taskbar-guard`,
+/// `jump-list-icons`, ...) never match and are left untouched.
+fn remove_stale_icon_images(dir: &Path, in_use: &HashSet<PathBuf>) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if !file_type.is_file()
+            || !entry
+                .file_name()
+                .to_str()
+                .is_some_and(is_icon_image_name)
+            || in_use.contains(&path)
+        {
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed += 1,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                log::debug!(
+                    "Failed to delete stale tray icon image {}: {err}",
+                    path.display()
+                );
+            }
+        }
+    }
+    removed
+}
+
 /// Computes a hash of the icon image.
 fn image_to_hash(icon_image: &image::RgbaImage) -> String {
     let mut hasher = DefaultHasher::new();
@@ -590,7 +723,10 @@ fn session_identity(data: &IconEventData) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, OnceLock};
+    use std::{
+        collections::HashMap,
+        sync::{Arc, OnceLock},
+    };
 
     use super::*;
     use crate::utils::{
@@ -801,5 +937,143 @@ mod tests {
             Some(4)
         );
         assert_eq!(*reported.lock(), [(guid.to_string(), 4)]);
+    }
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("slu-tray-icon-test-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn saved_image(path: &Path) -> SavedIconImage {
+        SavedIconImage {
+            hash: "hash".to_string(),
+            path: path.to_path_buf(),
+            is_glyph: false,
+        }
+    }
+
+    #[test]
+    fn recognises_only_cached_icon_image_names() {
+        assert!(is_icon_image_name("1204e6_2d1c_1dd909ed5b61ad__2a1b3c4d.png"));
+        assert!(is_icon_image_name("550e8400-e29b-41d4-a716-446655440000__0.png"));
+        assert!(!is_icon_image_name("twm_1234.json"));
+        assert!(!is_icon_image_name("sluhk-abcdef3.dll"));
+        assert!(!is_icon_image_name("1204e6_badge.png"));
+        assert!(!is_icon_image_name("cached__1.png.tmp"));
+        assert!(!is_icon_image_name("__1.png"));
+        assert!(!is_icon_image_name("owner__1.png"));
+        assert!(!is_icon_image_name("cached__xyz.png"));
+        assert!(!is_icon_image_name("cached__.png"));
+    }
+
+    #[test]
+    fn removes_only_stale_icon_images_from_the_temp_dir() {
+        let dir = TestDir::new();
+        let root = &dir.0;
+        let keep = [
+            "sluhk-0123abcd.dll",
+            "twm_1a2b.json",
+            "1204_badge.png",
+            "some_file.tmp",
+            ".tmp.png",
+        ];
+        let stale = [
+            "1204e6_2d1c_1dd909ed5b61ad__2a1b3c4d.png",
+            "550e8400-e29b-41d4-a716-446655440000__7ff1.png",
+        ];
+        let in_use = root.join("abc_1_2__3.png");
+        for name in keep {
+            std::fs::write(root.join(name), b"keep").unwrap();
+        }
+        for name in stale {
+            std::fs::write(root.join(name), b"stale").unwrap();
+        }
+        std::fs::write(&in_use, b"live").unwrap();
+        // nested files and folders are never visited, even if named like cached images
+        let sub = root.join("jump-list-icons");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("abc__1.png"), b"nested").unwrap();
+        let folder = root.join("aaa__2.png");
+        std::fs::create_dir_all(&folder).unwrap();
+
+        let live: HashSet<PathBuf> = [in_use.clone()].into_iter().collect();
+        assert_eq!(remove_stale_icon_images(root, &live), stale.len());
+
+        for name in stale {
+            assert!(!root.join(name).exists(), "{name} should be deleted");
+        }
+        for name in keep {
+            assert!(root.join(name).exists(), "{name} should be kept");
+        }
+        assert!(in_use.exists());
+        assert!(sub.join("abc__1.png").exists());
+        assert!(folder.is_dir());
+
+        // nothing left to delete on the next run
+        assert_eq!(remove_stale_icon_images(root, &live), 0);
+    }
+
+    #[test]
+    fn releases_images_no_longer_used_by_any_icon() {
+        let dir = TestDir::new();
+        let root = &dir.0;
+        let (state, _) = tray_state(&[]);
+        let first = uuid::Uuid::from_u128(1);
+        let second = uuid::Uuid::from_u128(2);
+        state.process_event(add(first));
+        state.process_event(add(second));
+
+        let first_image = root.join("aaaa_1_2__1.png");
+        let second_image = root.join("aaaa_1_2__2.png");
+        let unrelated = root.join("sluhk-abc.dll");
+        for path in [&first_image, &second_image, &unrelated] {
+            std::fs::write(path, b"img").unwrap();
+        }
+        state.icons.with_lock(|icons| {
+            icons.get_mut(&first.to_string()).unwrap().icon_path = Some(first_image.clone());
+            icons.get_mut(&second.to_string()).unwrap().icon_path = Some(second_image.clone());
+        });
+        state.images.replace(HashMap::from([(
+            "aaaa_1_2".to_string(),
+            HashMap::from([
+                (1, saved_image(&first_image)),
+                (2, saved_image(&second_image)),
+                (3, saved_image(&unrelated)),
+            ]),
+        )]));
+
+        // images used by an icon are kept
+        state.release_icon_image(root, &first_image);
+        state.release_icon_image(root, &second_image);
+        assert!(first_image.exists() && second_image.exists());
+        assert_eq!(state.images.get("aaaa_1_2", |images| images.len()), Some(3));
+
+        // once no icon points to the image, its cached copy is dropped and deleted
+        state.icons.remove(&first.to_string());
+        state.release_icon_image(root, &first_image);
+        assert!(!first_image.exists());
+        assert!(second_image.exists());
+        assert_eq!(state.images.get("aaaa_1_2", |images| images.len()), Some(2));
+
+        // files that are not cached icon images are never deleted
+        state.release_icon_image(root, &unrelated);
+        assert!(unrelated.exists());
+        let outside = root.join("nested").join("aaaa__3.png");
+        std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
+        std::fs::write(&outside, b"img").unwrap();
+        state.release_icon_image(root, &outside);
+        assert!(outside.exists());
     }
 }

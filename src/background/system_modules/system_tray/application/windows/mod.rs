@@ -81,6 +81,10 @@ impl SystemTraySystem for WindowsSystemTray {
             }
         });
 
+        // no icon has been registered yet (the hook is not installed), so the icon images
+        // cached in the temp dir by previous sessions are all stale.
+        self.state.cleanup_stale_images();
+
         log::trace!("Creating system tray hook loader");
         self._loader = Some(TrayHookLoader::new()?);
         Ok(())
